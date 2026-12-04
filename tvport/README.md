@@ -146,6 +146,14 @@ Apple's way to give each Apple TV profile its own data is the User Management ca
 - **Launching needs an awake TV.** Installs work while it sleeps.
 - Only one build runs at a time.
 
+## Build and install from the command line
+
+To build and provision a tvOS app for an Apple TV without installing it, run `tvport/backend.py build GAME_FOLDER --team TEAM --sign-for-device UDID`. The signing option is mutually exclusive with `build --device`, which builds and installs in one step.
+
+To install or reinstall an existing build, or to resend its `romfs.img`, run `tvport/backend.py install GAME_FOLDER --device UDID --bundle BUNDLE_ID`. Use the `bundle_id` from the build's `done` event. Both commands emit JSON lines. Install emits `{"event":"done","bundle_id":"…","installed":true}` after checking the app's bundle ID and platform, installing it, transferring the image, and confirming the byte count on the device. A failed install or transfer emits an `error` event and exits with status 1.
+
+Back up saves explicitly with `tvport/backend.py backup GAME_FOLDER --device UDID --bundle BUNDLE_ID`. The separate `install` command leaves saves alone. Start the app with `tvport/backend.py launch --device UDID --bundle BUNDLE_ID`. For an isolated run, set `TVPORT_DATA` to a separate data directory and use a separate game work folder.
+
 ## Tests
 
 ```bash

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """TVPort backend: builds a Switch game you own into an Apple TV app, installs it, and reads back how it ran.
 
-The Mac app drives this; it also runs on its own. Commands print JSON: `devices`, `inspect` and `diagnose` one object, `build`
+The Mac app drives this; it also runs on its own. Commands print JSON: `devices`, `inspect` and `diagnose` one object, `build` and `install`
 a stream of one object per line, {"event": "stage" | "log" | "progress" | "error" | "done", ...}.
 
 The game goes through nxnative as usual (scripts/build_ipa_from_nsp.py makes <title ID>_build: rewritten modules and shaders), then
@@ -57,6 +57,8 @@ MANIFEST = 'tvport-manifest.json'   # the TV's listing a backup was copied from
 ICLOUD = Path.home() / 'Library/Mobile Documents/com~apple~CloudDocs'
 ICLOUD_SAVES = 'TVPort Saves'
 TV_TIMEOUT_S = 60
+INSTALL_TIMEOUT_S = 180
+ROMFS_TRANSFER_TIMEOUT_S = 3600
 LAUNCH_SETTLE_S = 3
 SAVE_FILE = re.compile(r'^save(\.p-[a-z0-9-]+)?(_device)?/.')   # each player's committed save; save.work, save.new and the like are working copies
 
@@ -374,7 +376,7 @@ def apple_tvs(listing: dict) -> list:
 
 def installed_files(device: str, bundle: str) -> dict:
     try:
-        data = devicectl_json('device', 'info', 'files', '--device', device, '--domain-type', 'appDataContainer', '--domain-identifier', bundle, '--subdirectory', CACHES)
+        data = devicectl_json('device', 'info', 'files', '--device', device, '--domain-type', 'appDataContainer', '--domain-identifier', bundle, '--subdirectory', CACHES, timeout=TV_TIMEOUT_S)
     except (Failure, json.JSONDecodeError):
         return {}
     return {f.get('relativePath'): f.get('metadata', {}).get('size') for f in data.get('result', {}).get('files', [])}
@@ -719,20 +721,40 @@ def compile_app(game: Game, project: Path, device: Optional[str]) -> None:
     emit('progress', value=1.0)
 
 
-def install(game: Game, device: str, bundle: str) -> None:
-    stage('Installing on the Apple TV')
-    if not game.app or not (game.app / 'embedded.mobileprovision').is_file():
+def install(game: Game, device: str, bundle: str, *, always_transfer: bool = False) -> None:
+    app, romfs = game.app, game.romfs
+    if not app or not (app / 'embedded.mobileprovision').is_file():
         raise Failure('Build the app first: there is no signed app to install')
-    result = run(['xcrun', 'devicectl', 'device', 'install', 'app', '--device', device, game.app])
+    if not romfs or (size := romfs.stat().st_size) == 0:
+        raise Failure('Build the game first: its RomFS image is missing or empty')
+    stage('Installing on the Apple TV')
+    result = run(['xcrun', 'devicectl', 'device', 'install', 'app', '--device', device, '--timeout', INSTALL_TIMEOUT_S, app])
     if result.returncode:
         raise Failure(result.stderr.strip()[-900:] or 'The install failed')
     stage('Checking the game files on the Apple TV')
-    size = game.romfs.stat().st_size
-    if installed_files(device, bundle).get('romfs.img') == size:
+    if not always_transfer and installed_files(device, bundle).get('romfs.img') == size:
         emit('log', line='The game files are already on the Apple TV.')
         return
     emit('log', line=f'Sending the game files ({size / 2**30:.1f} GB). This takes a few minutes over the network.')
-    stream(['xcrun', 'devicectl', 'device', 'copy', 'to', '--device', device, '--domain-type', 'appDataContainer', '--domain-identifier', bundle, '--source', game.romfs, '--destination', f'{CACHES}/romfs.img'])
+    stream(['xcrun', 'devicectl', 'device', 'copy', 'to', '--device', device, '--domain-type', 'appDataContainer', '--domain-identifier', bundle,
+            '--timeout', ROMFS_TRANSFER_TIMEOUT_S, '--source', romfs, '--destination', f'{CACHES}/romfs.img'])
+    if always_transfer and installed_files(device, bundle).get('romfs.img') != size:
+        raise Failure('The app installed, but the Apple TV did not confirm the game files. Reconnect it and retry the install.')
+
+
+def cmd_install(args) -> None:
+    with one_build_at_a_time():
+        game = Game(args.folder)
+        if not game.app or not (game.app / 'Info.plist').is_file():
+            raise Failure('Build the game for Apple TV before installing it')
+        try:
+            info = plistlib.loads((game.app / 'Info.plist').read_bytes())
+        except (OSError, plistlib.InvalidFileException):
+            raise Failure('The built app has an unreadable Info.plist. Rebuild it before installing.') from None
+        if not isinstance(info, dict) or info.get('CFBundleIdentifier') != args.bundle or info.get('CFBundleSupportedPlatforms') != ['AppleTVOS']:
+            raise Failure('The built app does not match the expected Apple TV bundle. Rebuild it before installing.')
+        install(game, args.device, args.bundle, always_transfer=True)
+        emit('done', bundle_id=args.bundle, installed=True)
 
 
 def one_build_at_a_time():
@@ -769,7 +791,7 @@ def cmd_build(args) -> None:
                           'busy': 'The game kept saving during each copy, so this build goes ahead without a new backup.'}[backup['state']])
     project = generate_project(game, args, team, bundle, python)
     bundle_shaders(game, project)
-    compile_app(game, project, args.device)
+    compile_app(game, project, args.device or args.sign_for_device)
     game.save_state(bundle_id=bundle, art=str(args.art) if args.art else None, mode=args.mode, texture_cap=args.texture_cap, render_scale=args.render_scale)
     if args.device:
         install(game, args.device, bundle)
@@ -926,7 +948,9 @@ def main() -> int:
     build.add_argument('folder', type=Path)
     build.add_argument('--keys', type=Path)
     build.add_argument('--team')
-    build.add_argument('--device')
+    destination = build.add_mutually_exclusive_group()
+    destination.add_argument('--device', help='sign, install and copy data to this Apple TV')
+    destination.add_argument('--sign-for-device', help='use this Apple TV when provisioning the build, without installing it')
     build.add_argument('--art', type=Path)
     build.add_argument('--mode', choices=('handheld', 'docked'), default='handheld')
     build.add_argument('--texture-cap', type=int, choices=TEXTURE_CAPS, default=512)
@@ -936,6 +960,10 @@ def main() -> int:
     build.add_argument('--fps', action='store_true')
     build.add_argument('--players', default='')
     build.add_argument('--icloud', action='store_true')
+    deploy = commands.add_parser('install')
+    deploy.add_argument('folder', type=Path)
+    deploy.add_argument('--device', required=True)
+    deploy.add_argument('--bundle', required=True, help='the bundle_id from the build result')
     backup = commands.add_parser('backup')
     backup.add_argument('folder', type=Path)
     backup.add_argument('--device', required=True)
@@ -954,13 +982,13 @@ def main() -> int:
     commands.add_parser('doctor')
     commands.add_parser('setup')
     args = parser.parse_args()
-    streamed = args.command in ('build', 'setup')
+    streamed = args.command in ('build', 'install', 'setup')
     try:
         if BUNDLED:
             if args.command == 'setup':
                 stage('Unpacking the engine')
             REPO = unpack_engine(HERE, DATA)
-        {'devices': cmd_devices, 'inspect': cmd_inspect, 'preview': cmd_preview, 'build': cmd_build, 'backup': cmd_backup, 'launch': cmd_launch, 'diagnose': cmd_diagnose,
+        {'devices': cmd_devices, 'inspect': cmd_inspect, 'preview': cmd_preview, 'build': cmd_build, 'install': cmd_install, 'backup': cmd_backup, 'launch': cmd_launch, 'diagnose': cmd_diagnose,
          'doctor': cmd_doctor, 'setup': cmd_setup, 'autobackup': cmd_autobackup}[args.command](args)
     except Failure as failure:
         if streamed:
