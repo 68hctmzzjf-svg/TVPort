@@ -1,9 +1,13 @@
+import contextlib
+import io
 import json
+import plistlib
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import DEFAULT, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import backend  # noqa: E402
@@ -107,6 +111,97 @@ class OneBuildAtATime(unittest.TestCase):
                 backend.one_build_at_a_time().close()
             finally:
                 backend.DATA = original
+
+
+class InstallCLI(unittest.TestCase):
+    bundle = 'dev.tvport.test.g0100000000010000'
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        build = self.folder / '0100000000010000_build'
+        (build / 'patched_test').mkdir(parents=True)
+        romfs = build / 'extract/test/RomFS.img'
+        romfs.parent.mkdir(parents=True)
+        romfs.write_bytes(b'romfs')
+        self.app = backend.Game(self.folder).app
+        self.app.mkdir(parents=True)
+        self.profile = self.app / 'embedded.mobileprovision'
+        self.profile.touch()
+        (self.app / 'Info.plist').write_bytes(plistlib.dumps({
+            'CFBundleIdentifier': self.bundle,
+            'CFBundleSupportedPlatforms': ['AppleTVOS'],
+        }))
+        self.output = io.StringIO()
+        self.enterContext(contextlib.redirect_stdout(self.output))
+        self.enterContext(patch.object(backend, 'DATA', self.folder / 'data'))
+        self.tool_run = self.enterContext(patch.object(backend, 'run', return_value=subprocess.CompletedProcess([], 0)))
+        self.stream = self.enterContext(patch.object(backend, 'stream'))
+        self.list_files = self.enterContext(patch.object(backend, 'installed_files', return_value={'romfs.img': 5}))
+
+    def install(self, bundle=None):
+        argv = ['backend.py', 'install', str(self.folder), '--device', 'test-tv', '--bundle', bundle or self.bundle]
+        with patch.object(sys, 'argv', argv):
+            status = backend.main()
+        return status, [json.loads(line) for line in self.output.getvalue().splitlines()]
+
+    def test_install_transfers_and_checks_game_data_before_done(self):
+        status, events = self.install()
+        self.assertEqual(status, 0)
+        self.assertEqual(events[-1], {'event': 'done', 'bundle_id': self.bundle, 'installed': True})
+        self.assertIn(self.app, self.tool_run.call_args.args[0])
+        self.assertEqual(self.stream.call_args.args[0][-1], 'Library/Caches/romfs.img')
+        self.list_files.assert_called_once_with('test-tv', self.bundle)
+
+    def test_bundle_mismatch_never_contacts_the_device(self):
+        status, events = self.install(bundle='other.bundle')
+        self.assertEqual(status, 1)
+        self.assertIn('expected Apple TV bundle', events[-1]['message'])
+        self.tool_run.assert_not_called()
+
+    def test_unsigned_app_never_contacts_the_device(self):
+        self.profile.unlink()
+        status, events = self.install()
+        self.assertEqual(status, 1)
+        self.assertIn('no signed app', events[-1]['message'])
+        self.tool_run.assert_not_called()
+
+    def test_install_failure_never_starts_transfer(self):
+        self.tool_run.return_value = subprocess.CompletedProcess([], 1, stderr='This profile does not cover this device')
+        status, events = self.install()
+        self.assertEqual(status, 1)
+        self.assertEqual(events[-1], {'event': 'error', 'message': self.tool_run.return_value.stderr})
+        self.stream.assert_not_called()
+
+    def test_interrupted_transfer_reports_failure(self):
+        self.stream.side_effect = backend.Failure('Device disconnected')
+        status, events = self.install()
+        self.assertEqual(status, 1)
+        self.assertEqual(events[-1], {'event': 'error', 'message': 'Device disconnected'})
+        self.list_files.assert_not_called()
+
+    def test_completed_transfer_requires_device_confirmation(self):
+        self.list_files.return_value = {'romfs.img': 2}
+        status, events = self.install()
+        self.assertEqual(status, 1)
+        self.assertIn('did not confirm the game files', events[-1]['message'])
+
+    def test_sign_for_device_provisions_without_installing(self):
+        self.enterContext(patch.object(backend.Game, 'prepared', True))
+        hooks = self.enterContext(patch.multiple(backend, engine_python=DEFAULT, generate_project=DEFAULT,
+                                                bundle_shaders=DEFAULT, compile_app=DEFAULT,
+                                                remember_shaders=DEFAULT, backup_saves=DEFAULT,
+                                                install=DEFAULT, restore_saves=DEFAULT, provisioning=DEFAULT))
+        hooks['engine_python'].return_value = '/fixture/bin/python3'
+        hooks['provisioning'].return_value = {}
+        argv = ['backend.py', 'build', str(self.folder), '--team', 'test', '--sign-for-device', 'test-tv']
+        with patch.dict(backend.os.environ), patch.object(sys, 'argv', argv):
+            self.assertEqual(backend.main(), 0)
+        self.assertEqual(hooks['compile_app'].call_args.args[2], 'test-tv')
+        for name in ('remember_shaders', 'backup_saves', 'install', 'restore_saves'):
+            hooks[name].assert_not_called()
+        self.assertEqual(json.loads(self.output.getvalue().splitlines()[-1])['event'], 'done')
 
 
 class Standalone(unittest.TestCase):
