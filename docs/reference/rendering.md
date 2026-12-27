@@ -454,6 +454,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_queue_origin` alternates two queues created with different origins on one device. GPU readback checks CW/CCW triangles, both current device origins, every cull mode, `front_facing`, negative-Y swizzles and the full-coverage proof: 389 checks pass with direct and deferred Metal encoding; restoring the previous winding expression fails 48. The complete Metal suite passes. Mario Wonder's full smoke route passes with the fix.
 - **Found on:** [Xenoblade Chronicles 2](../../dm/games/0100E95004038000/README.md#rendering), with native SDK initialization evidence and the comparison with Mario Wonder recorded there.
 
+### Presenting a frame releases an active draw descriptor
+
+- **Symptom:** On tvOS, the game closes at startup or during play with `CRASH sig=11` in `objc_msgSend` from `rp_end`. The failing call reads `colorAttachments` in `rpw_note` with `DM_NVN_BARRIER=game`.
+- **Cause** — The submit thread keeps the current draw descriptor in `g_rpw_pd` while it records stored textures. The display thread also called `m4_end` from `present_encode_m4`. This cleared the submit thread's texture tracking and could release the descriptor between two attachment reads.
+- **Fix** — End the present encoder with its own full device barrier and `endEncoding`. Leave draw tracking and cleanup to the submit thread.
+- **Found on** — [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md#found-on-this-game), Boomerang Fu and Rayman Legends on Apple TV.
+- **Check** — `t_present_snap draw` completes an offscreen present on a separate thread while a draw is open. With deferred encoding both on and off, the draw must keep its descriptor through the present and record the stored texture when it ends.
+
 ### The residency set committed before a present
 
 - **Symptom:** a pink window with every command buffer ignored while headless runs look right: the first presents fail on the display command buffer with `kIOGPUCommandBufferCallbackErrorPageFault`, and after a few of those macOS ignores every submission of the process ("Ignored (for causing prior/excessive GPU errors)").
