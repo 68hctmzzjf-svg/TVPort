@@ -15,12 +15,16 @@ void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stac
 void dm_guest_thread_join(void *tt) { (void)tt; }
 uint64_t now_ns(void) { return 0; }
 void *dm_pcmout_open(int ch) { (void)ch; return NULL; }
+void *dm_pcmout_open_sink(void) { return NULL; }
+int dm_audio_route(void) { return 2; }
 void dm_pcmout_close(void *k) { (void)k; }
 void dm_pcmout_start(void *k) { (void)k; }
 int dm_pcmout_append(void *k, void *b) { (void)k; (void)b; return 0; }
 void *dm_pcmout_released(void *k) { (void)k; return NULL; }
 void dm_pcmout_wait(void *k, int ms) { (void)k; (void)ms; }
 void hle_bind_system_event(void *ev, int ac) { (void)ev; (void)ac; }
+uint64_t hle_system_event_binding(void *ev) { (void)ev; return 1; }
+int hle_signal_system_event_binding(uint64_t b) { (void)b; return 1; }
 
 enum { SAMPLES = 240, NMIX = 8, NCMD = 6 };
 static int32_t mix[NMIX * SAMPLES];
@@ -67,7 +71,7 @@ static void test_headers(void) {
         }
     }
     g_hdr6 = g_hdr21 = 0;
-    int16_t out[FRAME_MAX * 2];
+    int16_t out[FRAME_MAX * DM_AUDIO_SINK_CHANNELS];
     for (size_t n = 0; n < 0x20; n++) assert(capture(list, n, out) == 0);
 }
 
@@ -75,7 +79,7 @@ static void test(int sdk, int incomplete) {
     // render_once starts with ID 0x14 for SDK 20+ (the Span version of GenerateCommand), 0x13 otherwise.
     g_sink_id = sdk == 21 ? 0x14 : 0x13;
     for (int s = 0; s < SAMPLES; s++) { mix[s] = 1000; mix[SAMPLES + s] = -1000; }
-    int16_t out[FRAME_MAX * 2];
+    int16_t out[FRAME_MAX * DM_AUDIO_SINK_CHANNELS];
 
     // An empty startup list must not choose a layout either.
     size_t n = build(sdk, NCMD);
@@ -103,7 +107,10 @@ static void test(int sdk, int incomplete) {
     assert(g_hdr6 == (sdk <= 6) && g_hdr21 == (sdk == 21) && g_sink4 == (sdk <= 5) && g_sink5 == (sdk == 5));
     assert(g_sink_id == (sdk <= 5 ? 0xf : sdk == 6 ? 0x10 : sdk == 21 ? 0x14 : 0x13));
     assert(got == SAMPLES);
-    for (int s = 0; s < SAMPLES; s++) assert(out[2 * s] == 1000 && out[2 * s + 1] == -1000);
+    for (int s = 0; s < SAMPLES; s++) {
+        assert(out[DM_AUDIO_SINK_CHANNELS * s] == 1000 && out[DM_AUDIO_SINK_CHANNELS * s + 1] == -1000);
+        assert(out[DM_AUDIO_SINK_CHANNELS * s + 6] == 1000 && out[DM_AUDIO_SINK_CHANNELS * s + 7] == -1000);
+    }
     n = build(sdk, NCMD);
     assert(capture(list, n, out) == SAMPLES);   // detection stays valid for later full frames
 }
