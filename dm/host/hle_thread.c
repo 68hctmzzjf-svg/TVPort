@@ -16,6 +16,8 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <mach/mach.h>
+#include <mach/mach_traps.h>
+#include <mach/thread_switch.h>
 #include <pthread/qos.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -57,6 +59,7 @@ typedef struct thr {
     int wkind, woke; uint64_t waddr, wkey; uint32_t wtag; int64_t wres;
     _Atomic int sleeping;      // inside SleepThread's timed sleep (not runnable; used by dm_yield_to_core_peers)
     int yield_pending;         // this caller woke a higher-priority thread pinned to its core: hand off before returning to guest code
+    int hand_dirty;            // 7ce52bbc0: this thread published its current hand_epoch (note_runnable) during the active SVC
     _Atomic uint64_t hand_epoch;   // this thread's current handoff: threads it makes runnable belong to it until its next thread SVC returns (svc_thread)
     struct { struct thr *by; uint64_t epoch; } hand[4]; int nhand;   // the handoffs this thread was made runnable for (its waker's, then those the waker belonged to), until it blocks (note_runnable / hand_leave)
     _Atomic int *host_work;    // points at the thread's dm_host_work (registered when the thread starts)
@@ -72,7 +75,8 @@ typedef struct thr {
     uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
     uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
-    uint64_t yrun_svc, yrun_t0, yrun_sig, yrun_sig2, poll_ret;   // Current run of yields: nsvc of the last yield, when the run began, and the caller's x19–x28 at the last two yields (a run lasts while no other SVC comes between two yields and those registers match one of the last two, thr_yield); when the last yield or short timed-out wait returned (poll_wait_begin)
+    uint64_t yrun_svc, yrun_t0, yrun_sigs[4], poll_ret;   // 7ce52bbc0: MRU set of up to 4 distinct step signatures (no duplicate eviction)
+    uint8_t yrun_nsig;
     mach_port_t mport;         // Host thread port (to get CPU time)
     _Atomic int qos_pending;   // SetThreadPriority from another thread changed prio: the thread applies the new class at its next SVC (only a thread can set its own QoS)
     uint32_t qos;
@@ -96,6 +100,7 @@ static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 #define MAX_H 4096
 static struct { int type; void *obj; } g_h[MAX_H];
 static pthread_key_t g_keythr;
+enum { YRUN_SIGS = 4 };
 static uint64_t g_next_id = 0x51;
 static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
 
@@ -131,7 +136,8 @@ static int thr_runnable(const thr_t *t) {
 }
 // Holding G. Whether t was made runnable for self's current handoff (by self, or by a thread that was) and has not blocked since
 static int thr_in_handoff(const thr_t *t, const thr_t *self) {
-    for (int i = 0; i < t->nhand; i++) if (t->hand[i].by == self && t->hand[i].epoch == self->hand_epoch) return 1;
+    uint64_t ep = atomic_load_explicit(&self->hand_epoch, memory_order_acquire);
+    for (int i = 0; i < t->nhand; i++) if (t->hand[i].by == self && t->hand[i].epoch == ep) return 1;
     return 0;
 }
 // Holding G. t blocked (a guest wait, a timed sleep, YieldToAnyThread): it gave its core back, so it no longer holds the threads whose handoff made it runnable
@@ -206,9 +212,10 @@ static void note_runnable(thr_t *t) {
     thr_t *self = pthread_getspecific(g_keythr);
     t->nhand = 0;
     if (!self || self == t || t->host_owned) return;
-    t->hand[t->nhand].by = self; t->hand[t->nhand++].epoch = self->hand_epoch;
+    t->hand[t->nhand].by = self; t->hand[t->nhand++].epoch = atomic_load_explicit(&self->hand_epoch, memory_order_relaxed);
+    self->hand_dirty = 1;
     for (int i = 0; i < self->nhand && t->nhand < 4; i++)
-        if (self->hand[i].by != t && self->hand[i].by->hand_epoch == self->hand[i].epoch) t->hand[t->nhand++] = self->hand[i];   // only handoffs still in progress
+        if (self->hand[i].by != t && atomic_load_explicit(&self->hand[i].by->hand_epoch, memory_order_acquire) == self->hand[i].epoch) t->hand[t->nhand++] = self->hand[i];   // only handoffs still in progress
     if (t->prio < self->prio && t->mask == 1ull << (self->core & 63) && !(self->mask & ~t->mask)) self->yield_pending = 1;   // a waker that can run on another core is not held (dm_yield_to_core_peers)
 }
 static void wake(thr_t *t, int64_t res) {
@@ -705,7 +712,25 @@ void svc_thread_dump(void) {
 // Same-core wake handoffs apply to every game. core_preempt additionally checks
 // already-runnable peers after every thread SVC; DM_PREEMPT overrides that option.
 // These are cooperative boundaries, not an asynchronous guest-core scheduler.
-static int svc_thread_impl(int num, uint64_t *regs);
+static int svc_thread_impl(int num, uint64_t *regs, thr_t *me);
+__attribute__((weak)) int mtl_sw_mode(const char *name, int dflt) { (void)name; return dflt; }
+__attribute__((weak)) int mtl_sw_on(int mode) { return mode == 1; }
+static int g_yield_pri = -1, g_yield_pri_ab;   // 2d0487121: DM_YIELD_PRI (default 1 = keep priority across yields via thread_switch)
+static void yield_pri_init(void) {
+    if (g_yield_pri >= 0) return;
+    const char *e = getenv("DM_YIELD_PRI"); g_yield_pri = 1; g_yield_pri_ab = 0;
+    if (e && !strncmp(e, "ab", 2)) { g_yield_pri_ab = mtl_sw_mode("DM_YIELD_PRI", 0); if (g_yield_pri_ab < 2) { g_yield_pri = g_yield_pri_ab; g_yield_pri_ab = 0; } }
+    else if (e && *e) g_yield_pri = atoi(e) != 0;
+    if (g_yield_pri_ab) LOG("DM_YIELD_PRI=%s: guest yields alternate with the DM_AB phases", e);
+    else if (!g_yield_pri) LOG("DM_YIELD_PRI=0: guest yields use sched_yield");
+}
+// 2d0487121 (#4445): Darwin's sched_yield is swtch_pri(0) which depresses priority for up to a 10 ms quantum.
+// Horizon's SleepThread(0/-1) only yields to same-or-higher priority (SWITCH_OPTION_NONE); YieldToAnyThread (-2) bounds depression to 1 ms.
+static void yield_cpu(int any) {
+    if (__builtin_expect(g_yield_pri < 0, 0)) yield_pri_init();
+    if (!(g_yield_pri_ab ? mtl_sw_on(g_yield_pri_ab) : g_yield_pri)) { sched_yield(); return; }
+    thread_switch(MACH_PORT_NULL, any ? SWITCH_OPTION_DEPRESS : SWITCH_OPTION_NONE, any ? 1 : 0);
+}
 // Yield back-off: on the Switch a yield with nothing else runnable costs nothing, but a guest loop that polls the tick and yields (Three Houses' frame limiter main+0x5be430 waited out each 33 ms frame this way:
 // 228,105 yields per frame on an iPhone, a P-core at full clock; a per-build cut in its patches.py now makes it sleep) becomes a host busy spin. A run of yields with no other SVC between them (and no progress, thr_yield) is let through as plain sched_yield for its first 2 ms;
 // after that each yield sleeps an eighth of the run so far, between 10 and 250 µs (a 23 ms limiter wait: about 90 sleeps instead of 200k yields, ending at most 250 µs late; idle workers polling for jobs the same).
@@ -723,11 +748,29 @@ static uint64_t yield_backoff_ns(uint64_t run_ns) {
     uint64_t s = run_ns / 8; if (s < 10000) s = 10000;
     return s < (uint64_t)cap ? s : (uint64_t)cap;
 }
-// sched_yield, or a short sleep once the wait has lasted run_ns past the back-off's start
-static void yield_for(thr_t *me, uint64_t run_ns) {
+// A yield of the core (any: lets lower-priority threads run too), or a short sleep once the wait has lasted run_ns past the back-off's start
+static void yield_for_(thr_t *me, uint64_t run_ns, int any) {
     uint64_t bo = yield_backoff_ns(run_ns);
     if (bo) { me->nbackoff++; me->sleeping = 1; struct timespec ts = {0, (long)bo}; nanosleep(&ts, 0); me->sleeping = 0; }
-    else sched_yield();
+    else yield_cpu(any);
+}
+static void yield_for(thr_t *me, uint64_t run_ns) { yield_for_(me, run_ns, 0); }
+// 7ce52bbc0: track up to cap distinct signatures in MRU order without duplicate eviction
+static inline int yrun_sig_match(uint64_t *arr, uint8_t *cnt, int cap, int same, uint64_t sig) {
+    if (!same) { arr[0] = sig; *cnt = 1; return 0; }
+    int n = *cnt < cap ? *cnt : cap;
+    for (int i = 0; i < n; i++) {
+        if (arr[i] == sig) {
+            for (int j = i; j > 0; j--) arr[j] = arr[j - 1];
+            arr[0] = sig;
+            return 1;
+        }
+    }
+    if (n < cap) n++;
+    *cnt = (uint8_t)n;
+    for (int j = n - 1; j > 0; j--) arr[j] = arr[j - 1];
+    arr[0] = sig;
+    return 0;
 }
 // One yield SVC of the calling thread (me may be NULL); regs = the guest registers at the SVC.
 // A run of yields is a wait only while the loop makes no progress: it also starts again when the caller's callee-saved registers x19–x28 differ from the last yield's. The SDK's
@@ -742,13 +785,16 @@ static void yield_for(thr_t *me, uint64_t run_ns) {
 // A loop that waits at two yields comes back to the registers of the yield before last: Hades' NetworkPollThread (main+0x27aaa0) yields between its passes (w23 = 0) and once
 // in each pass's wait for the nifm request (w23 = 2,000, its retry count), and spun a host core as one that moved on at every yield
 static void thr_yield(thr_t *me, const uint64_t *regs) {
-    if (!me) { sched_yield(); return; }
+    int any = (int64_t)regs[0] == -2;   // YieldToAnyThread
+    if (!me) { yield_cpu(any); return; }
     uint64_t y0 = now_ns(), sig = 0xcbf29ce484222325ull;
     for (int i = 19; i <= 28; i++) sig = (sig ^ regs[i]) * 0x100000001b3ull;
-    int moved = me->yrun_svc + 1 == me->nsvc && me->yrun_sig != sig && me->yrun_sig2 != sig;   // the loop moved on since its last two yields
-    me->nyield++; if (me->yrun_svc + 1 != me->nsvc || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc; me->yrun_sig2 = me->yrun_sig; me->yrun_sig = sig;
-    if (!moved) yield_for(me, y0 - me->yrun_t0);
-    me->poll_ret = now_ns();
+    int same = me->yrun_svc + 1 == me->nsvc;
+    int sig_hit = yrun_sig_match(me->yrun_sigs, &me->yrun_nsig, YRUN_SIGS, same, sig);
+    int moved = same && !sig_hit;   // the loop moved on since its last YRUN_SIGS distinct yields
+    me->nyield++; if (!same || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc;
+    if (!moved) yield_for_(me, y0 - me->yrun_t0, any);
+    me->poll_ret = moved ? y0 : now_ns();
     if (me->handle == 0x1001) { g_main_yield_ns += me->poll_ret - y0; g_main_yield_n++; }
 }
 // Spin waits (patch_nso.py "Spin waits"): a guest loop that polls memory with no SVC, which the rewriter has made go through a spin gate on every pass after the first. On the Switch
@@ -779,11 +825,10 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
 // run's steps and under SPIN_GAP_NS of guest work came after it (as for spin waits; a loop that works between its waits starts a new run each time), and once the run has lasted the
 // back-off's start its timeout becomes the back-off's sleep (yield_backoff_ns), which, unlike the sleep, ends at once when the wait is signalled. The yields' register test does not
 // apply: at the SVC the SDK's own frames hold the time left (SDK 3.5.1 InternalConditionVariableImplByHorizon::TimedWait, x21). → the timeout to wait with
-static int64_t poll_wait_begin(int64_t ns) {
-    if (ns <= 0 || ns >= 20000 || dm_detclock_enabled()) return ns;
-    thr_t *me = pthread_getspecific(g_keythr); if (!me) return ns;
+static int64_t poll_wait_begin(thr_t *me, int64_t ns) {
+    if (ns <= 0 || ns >= 20000 || dm_detclock_enabled() || !me) return ns;
     uint64_t now = now_ns();
-    if (me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) me->yrun_t0 = now;   // a new run
+    if (me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) { me->yrun_t0 = now; me->yrun_nsig = 0; }   // a new run
     me->yrun_svc = me->nsvc;
     uint64_t bo = yield_backoff_ns(now - me->yrun_t0);
     if (bo <= (uint64_t)ns) return ns;
@@ -791,9 +836,8 @@ static int64_t poll_wait_begin(int64_t ns) {
     return (int64_t)bo;
 }
 // After the wait (ns: the guest's timeout): a signalled wait ends the run, the loop moves on
-static void poll_wait_end(int64_t ns, int64_t r) {
-    if (ns <= 0 || ns >= 20000 || dm_detclock_enabled()) return;
-    thr_t *me = pthread_getspecific(g_keythr); if (!me) return;
+static void poll_wait_end(thr_t *me, int64_t ns, int64_t r) {
+    if (ns <= 0 || ns >= 20000 || dm_detclock_enabled() || !me) return;
     if (r == R_TIMEOUT) me->poll_ret = now_ns(); else me->yrun_svc = 0;
 }
 // The threads that yielded or passed through spin waits most since the last call (the power line every 300 frames, hle_nvn.c): "handle name N (back-off sleeps M)", at most two,
@@ -856,12 +900,18 @@ void dm_guest_sleep_ns(int64_t ns) {
         return;
     }
     thr_t *me = pthread_getspecific(g_keythr); if (me) me->sleeping = 1;
-    sleep_precise(now_ns() + (uint64_t)ns);
+    // 7ce52bbc0: short sleeps (< 100 us) issue a direct nanosleep instead of hitting sleep_precise's 20 us cutoff
+    if (ns < 100000) {
+        struct timespec ts = {0, (long)ns};
+        nanosleep(&ts, 0);
+    } else {
+        sleep_precise(now_ns() + (uint64_t)ns);
+    }
     if (me) me->sleeping = 0;
 }
 int svc_thread(int num, uint64_t *regs) {
-    int r = svc_thread_impl(num, regs);
     thr_t *me = pthread_getspecific(g_keythr);
+    int r = svc_thread_impl(num, regs, me);
     // The default path hands off only after a wake. The optional broader mode
     // also checks peers that were already runnable, without serializing every
     // game's SVCs behind unrelated busy workers by default.
@@ -869,12 +919,19 @@ int svc_thread(int num, uint64_t *regs) {
         uint64_t t0 = now_ns(); int w = dm_yield_to_core_peers(g_core_preempt);
         if (w) { g_preempt_n++; g_preempt_ns += now_ns() - t0; }
     }
-    if (me) { me->yield_pending = 0; me->hand_epoch++; }   // the handoff is complete: threads this one made runnable no longer hold it
+    if (me) {
+        me->yield_pending = 0;
+        if (me->hand_dirty) {
+            me->hand_dirty = 0;
+            uint64_t ep = atomic_load_explicit(&me->hand_epoch, memory_order_relaxed);
+            atomic_store_explicit(&me->hand_epoch, ep + 1, memory_order_release);
+        }
+    }   // the handoff is complete: threads this one made runnable no longer hold it
     return r;
 }
-static int svc_thread_impl(int num, uint64_t *regs) {
-    { thr_t *me = pthread_getspecific(g_keythr); if (me) { me->last_svc = num; me->last_lr = regs[30]; me->nsvc++; } }
-    if (g_flag.thr && num != 0x0B) { thr_t *me = pthread_getspecific(g_keythr); LOG("[%#x] svc %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx", me ? me->handle : 0, num, regs[0], regs[1], regs[2], regs[3]); }
+static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
+    if (me) { me->last_svc = num; me->last_lr = regs[30]; me->nsvc++; }
+    if (g_flag.thr && num != 0x0B) LOG("[%#x] svc %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx", me ? me->handle : 0, num, regs[0], regs[1], regs[2], regs[3]);
     switch (num) {
     case 0x08: {  // CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)
         thr_t *t = calloc(1, sizeof *t);
@@ -906,12 +963,12 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         int64_t ns = (int64_t)regs[0];
         // A sleep, and YieldToAnyThread (-2), which takes the thread off its core so that lower-priority threads run there, end its part in a handoff;
         // the other yields (0, -1) pass the core only to threads of its own priority or higher
-        if (ns > 0 || ns == -2) { thr_t *me = pthread_getspecific(g_keythr); if (me && me->nhand) { pthread_mutex_lock(&G); hand_leave(me); pthread_mutex_unlock(&G); } }
+        if ((ns > 0 || ns == -2) && me && me->nhand) { pthread_mutex_lock(&G); hand_leave(me); pthread_mutex_unlock(&G); }
         if ((ns > 0 && dm_detclock_enabled()) || ns >= 20000) dm_guest_sleep_ns(ns);
         // Yield (0 / -1 / -2), and sleeps shorter than 20 µs, which sleep_precise would return from at once: Super Mario Galaxy's Hagi polls with SleepThread(100 ns) (main+0x517c),
         // which kept a core at 100% (1.4 billion calls in 200 s); as yields they get the back-off below.
         // Count and time of the main thread's yields are recorded: a render task graph's "wait for everything to finish" is often pure polling + yield; measure how much of a frame it takes
-        else thr_yield(pthread_getspecific(g_keythr), regs);
+        else thr_yield(me, regs);
         return 1;
     }
     case 0x0C: { pthread_mutex_lock(&G); thr_t *t = h_get((uint32_t)regs[1], O_THREAD);
@@ -1001,9 +1058,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         st32(key, 1);
         t->wkey = key; t->waddr = addr; t->wtag = (uint32_t)regs[2];
 #endif
-        int64_t r = block(t, 2, poll_wait_begin((int64_t)regs[3]));   // Timeout: the lock is not re-acquired (user mode takes it itself)
+        int64_t r = block(t, 2, poll_wait_begin(t, (int64_t)regs[3]));   // Timeout: the lock is not re-acquired (user mode takes it itself)
         pthread_mutex_unlock(&G);
-        poll_wait_end((int64_t)regs[3], r);
+        poll_wait_end(t, (int64_t)regs[3], r);
         regs[0] = (uint64_t)r; return 1;
     }
     case 0x1D: {  // SignalProcessWideKey(x0 condition key, w1 count, <=0 all)
@@ -1024,9 +1081,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         int ok = type == 3 ? ld64(addr) == regs[2] : type == 2 ? (int32_t)v == val : (int32_t)v < val;
         if (ok && type == 1) { while (!cas32(addr, &v, v - 1)) if (!((int32_t)v < val)) { ok = 0; break; } }
         if (!ok) r = R_BAD_STATE;
-        else { t->waddr = addr; r = block(t, 3, poll_wait_begin((int64_t)regs[3])); }
+        else { t->waddr = addr; r = block(t, 3, poll_wait_begin(t, (int64_t)regs[3])); }
         pthread_mutex_unlock(&G);
-        if (ok) poll_wait_end((int64_t)regs[3], r);
+        if (ok) poll_wait_end(t, (int64_t)regs[3], r);
         regs[0] = (uint64_t)r; return 1;
     }
     case 0x35: {  // SignalToAddress(x0 address, w1 type, w2 value, w3 count): 0 wake, 1 increment if equal and wake, 2 if equal modify the value by waiter count and wake
@@ -1072,7 +1129,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         regs[0] = (uint64_t)r; return 1;
     }
     case 0x18: {  // WaitSynchronization(→w1 index; x1 handle array, w2 count, x3 timeout)
-        thr_t *t = cur(); const uint32_t *hs = (const uint32_t *)regs[1]; int n = (int)regs[2]; int64_t ns = poll_wait_begin((int64_t)regs[3]);
+        thr_t *t = me ? me : cur(); const uint32_t *hs = (const uint32_t *)regs[1]; int n = (int)regs[2]; int64_t ns = poll_wait_begin(t, (int64_t)regs[3]);
         int64_t deadline = ns > 0 ? (dm_detclock_enabled() ? (int64_t)guest_ns() : now_mono_ns()) + ns : 0;
         pthread_mutex_lock(&G);
         int64_t r; int idx = -1;
@@ -1088,7 +1145,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             if (br == R_TIMEOUT) { r = R_TIMEOUT; break; }
         }
         pthread_mutex_unlock(&G);
-        poll_wait_end((int64_t)regs[3], r);
+        poll_wait_end(t, (int64_t)regs[3], r);
         regs[0] = (uint64_t)r; regs[1] = idx >= 0 ? (uint64_t)idx : 0; return 1;
     }
     case 0x19: {  // CancelSynchronization(w0 thread)

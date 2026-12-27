@@ -27,13 +27,35 @@ static void *guest_block(size_t size) {
 #if TARGET_OS_TV
     const char *use = getenv("DM_GUEST_FILE");
     if (!use || strcmp(use, "0")) {
-        char path[1024]; snprintf(path, sizeof path, "%s/Library/Caches/guest.bin", getenv("HOME"));
-        unlink(path);
-        int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
-        void *m = MAP_FAILED;
-        if (fd >= 0) { unlink(path); if (!ftruncate(fd, (off_t)size)) m = mmap(NULL, size, PROT_NONE, MAP_SHARED, fd, 0); close(fd); }
-        if (m != MAP_FAILED) { LOG("guest memory: %zu MB backed by a file, outside the app's memory limit", size >> 20); return m; }
-        LOG("[RED] guest memory: no backing file (errno %d): anonymous memory, inside the app's memory limit", errno);
+        void *m = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (m != MAP_FAILED) {
+            // Split across 1 GB sparse unlinked files (as upstream nxnative DM_GUEST_FILE_CHUNK=1G):
+            // a single multi-GB file serializes dirty-page writeback and page faults on one XNU vnode lock.
+            size_t chunk = (size_t)1 << 30;
+            size_t mapped = 0;
+            int nchunks = 0, ok = 1, err = 0;
+            for (size_t off = 0; off < size; off += chunk, nchunks++) {
+                size_t len = size - off < chunk ? size - off : chunk;
+                char path[1024];
+                snprintf(path, sizeof path, "%s/Library/Caches/guest-%d-%d.bin", getenv("HOME"), (int)getpid(), nchunks);
+                unlink(path);
+                int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                if (fd < 0) { err = errno; ok = 0; break; }
+                unlink(path);
+                if (ftruncate(fd, (off_t)len) || mmap((uint8_t *)m + off, len, PROT_NONE, MAP_SHARED | MAP_FIXED, fd, 0) != (uint8_t *)m + off) {
+                    err = errno; close(fd); ok = 0; break;
+                }
+                close(fd);
+                mapped += len;
+            }
+            if (ok) {
+                LOG("guest memory: %zu MB backed by %d sparse files (%zu MB chunks), outside the app's memory limit", size >> 20, nchunks, chunk >> 20);
+                return m;
+            }
+            if (mapped) mmap(m, mapped, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+            LOG("[RED] guest memory: no backing file (errno %d): anonymous memory, inside the app's memory limit", err);
+            return m;
+        }
     }
 #endif
     return mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
