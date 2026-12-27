@@ -67,3 +67,10 @@ int dm_movie_playing(void);   // hle_movie.c: a video decoder of the SDK's movie
 void dm_audio_suspend(int on);
 uint64_t dm_audio_render_calls(void);   // Cumulative sound card callback count (the silent sink is not counted)
 void dm_audio_reset(void);   // iOS media services reset: recreate the AudioUnits (hle_audio.c)
+// 1af88aad6: 5.1 surround passthrough & dynamic output route tracking
+void dm_audio_route_changed(void);
+int dm_audio_output_channels(void);
+int dm_audio_route(void);
+enum { DM_AUDIO_SINK_CHANNELS = 8 };   // L R C LFE Ls Rs + pre-clamped stereo fold (L R)
+void *dm_pcmout_open_sink(void);
+void dm_audio_device_changed(void);

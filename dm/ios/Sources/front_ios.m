@@ -12,6 +12,7 @@
 #include "dm.h"
 #include "haptics_apple.h"
 #include "save_sync.h"
+#include "ios_audio_channels.h"
 #import "CloudSaves.h"
 
 UIView *dm_gamepad_view(CGRect frame);
@@ -320,6 +321,21 @@ void front_save_failed(int err) {
 // the category is Playback, as a game's or media app's: the ring / silent switch does not mute it (the default SoloAmbient follows the switch, which silenced the game whenever the phone was on silent) and it still interrupts other apps' audio.
 // Set once at boot and again on return to the foreground (the system may reset it after an interruption)
 static int g_session_off;   // the last activation failed (another app or a call still held the session): tried again when the app becomes active
+// 1af88aad6 + ff041591a: default stereo, DM_AUDIO_CHANNELS=6 (or 0 / auto) opts into 5.1 on routes with maximumOutputNumberOfChannels >= 6 (e.g. Apple TV 4K + Sonos eARC)
+static void front_ios_audio_channels(AVAudioSession *s) {
+    NSError *e = nil;
+    NSInteger most = s.maximumOutputNumberOfChannels;
+    const char *env = getenv("DM_AUDIO_CHANNELS");
+    dm_ios_audio_channel_plan plan = dm_ios_audio_channel_plan_for(most, s.outputNumberOfChannels, s.preferredOutputNumberOfChannels, env);
+    if (plan.invalid_env)
+        LOG("audio session: ignoring invalid DM_AUDIO_CHANNELS=\"%s\"; using stereo (expected 2, 6, 0, or auto)", env);
+    if (plan.capped)
+        LOG("audio session: output channels capped to 2 (%s)", plan.from_env ? "DM_AUDIO_CHANNELS" : "iOS/tvOS default; set DM_AUDIO_CHANNELS=6 for 5.1");
+    if (plan.set_preferred && ![s setPreferredOutputNumberOfChannels:plan.want error:&e])
+        LOG("[RED] audio session: %ld output channels could not be set: %s", (long)plan.want, e.localizedDescription.UTF8String);
+    int eff = dm_ios_effective_output_channels(most, s.outputNumberOfChannels, s.preferredOutputNumberOfChannels, env);
+    LOG("audio session: route %s, output channels %ld (route maximum %ld, host effective %d)", s.currentRoute.outputs.firstObject.portType.UTF8String ?: "(none)", (long)s.outputNumberOfChannels, (long)most, eff);
+}
 void front_ios_audio_session(void) {
     AVAudioSession *s = AVAudioSession.sharedInstance; NSError *e = nil;
     if (![s setCategory:AVAudioSessionCategoryPlayback error:&e]) LOG("[RED] audio session category could not be set: %s", e.localizedDescription.UTF8String);
@@ -328,6 +344,11 @@ void front_ios_audio_session(void) {
     g_session_off = ![s setActive:YES error:&e];
     if (g_session_off) LOG("[RED] audio session activation failed: %s", e.localizedDescription.UTF8String);
     LOG("audio session: sample rate %.0f Hz, I/O buffer %.2f ms (asked for 5 ms)", s.sampleRate, s.IOBufferDuration * 1000);
+    front_ios_audio_channels(s);
+}
+int dm_ios_output_channels(void) {
+    AVAudioSession *s = AVAudioSession.sharedInstance;
+    return dm_ios_effective_output_channels(s.maximumOutputNumberOfChannels, s.outputNumberOfChannels, s.preferredOutputNumberOfChannels, getenv("DM_AUDIO_CHANNELS"));
 }
 
 // Real audio output is suspended (the silent sink paces the game) while the app is in the background or another audio session has interrupted ours (Siri, an alarm, a call).
@@ -345,6 +366,12 @@ static void front_ios_audio_watch(void) {
             if (!g_audio_bg) front_ios_audio_session();
         }
         front_ios_audio_apply();
+    }];
+    [nc addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        NSUInteger reason = [n.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+        if (reason == AVAudioSessionRouteChangeReasonCategoryChange) return;
+        LOG("audio session: route changed (reason %lu)", (unsigned long)reason);
+        front_ios_audio_channels(AVAudioSession.sharedInstance); dm_audio_route_changed();
     }];
     [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         (void)n; LOG("audio session: the media services were reset; setting the session and the outputs up again");

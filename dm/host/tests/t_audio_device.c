@@ -163,7 +163,7 @@ int main(void) {
     // Failure after listener registration follows the same cleanup path as Close.
     unit.device = 1; unit.rate = 48000; unit.init_error = kAudioUnitErr_FailedInitialization;
     aout failed = {.ch = 2};
-    assert(au_create(&failed) == kAudioUnitErr_FailedInitialization && !failed.au && unit.disposals == 2);
+    assert(au_create(&failed, 0) == kAudioUnitErr_FailedInitialization && !failed.au && unit.disposals == 2);
     puts("audio device: switching, rate changes, limits, diagnostic override and listener cleanup passed");
     return 0;
 }
