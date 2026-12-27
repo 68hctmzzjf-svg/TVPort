@@ -38,6 +38,8 @@
 static dispatch_queue_t queue;
 static NSMutableArray<DmRumbleChannel *> *channels[DM_PLAYERS];
 static GCController *controllers[DM_PLAYERS];
+static BOOL remoteConnected[DM_PLAYERS];
+static void (*remoteSink)(int player, float lo, float hi);
 #if TARGET_OS_IPHONE
 static BOOL phoneSupported;
 #endif
@@ -304,6 +306,13 @@ static void apply(dm_haptic_state s) {
     dispatch_async(queue, ^{ @autoreleasepool {
         if (s.epoch != dm_haptics_epoch(s.player)) return;
         NSArray<DmRumbleChannel *> *out = channels[s.player];
+        if (!out.count && remoteConnected[s.player] && remoteSink) {
+            float lo = fmaxf(s.motor[0].amplitude_low, s.motor[1].amplitude_low) * gain;
+            float hi = fmaxf(s.motor[0].amplitude_high, s.motor[1].amplitude_high) * gain;
+            remoteSink(s.player, isfinite(lo) ? fmaxf(0.f, fminf(1.f, lo)) : 0.f,
+                                 isfinite(hi) ? fmaxf(0.f, fminf(1.f, hi)) : 0.f);
+            return;
+        }
 #if !TARGET_OS_IPHONE
         if ([out.firstObject isKindOfClass:DmDs4Channel.class]) { ds4_apply(s); return; }
 #endif
@@ -369,7 +378,7 @@ static void configure(int p, GCController *controller) {
         add_engine(p, -1, @"phone", ^CHHapticEngine *(NSError **e) { return [[CHHapticEngine alloc] initWithAudioSession:AVAudioSession.sharedInstance error:e]; });
     }
 #endif
-    dm_haptics_route(p, channels[p].count != 0);
+    dm_haptics_route(p, channels[p].count != 0 || remoteConnected[p]);
 }
 void dm_haptics_apple_controller(int p, GCController *controller) {
     if (!queue || p < 0 || p >= DM_PLAYERS) return;
@@ -381,10 +390,32 @@ void dm_haptics_apple_controller(int p, GCController *controller) {
     }
     pthread_mutex_unlock(&routeLock);
 }
+void dm_haptics_apple_set_remote_sink(void (*sink)(int player, float lo, float hi)) {
+    remoteSink = sink;
+}
+void dm_haptics_apple_remote(int p, int connected) {
+    if (!queue || p < 0 || p >= DM_PLAYERS) return;
+    pthread_mutex_lock(&routeLock);
+    BOOL on = connected != 0;
+    if (remoteConnected[p] != on) {
+        remoteConnected[p] = on;
+        if (!controllers[p]) {
+            dm_haptics_route(p, 0);
+            dispatch_sync(queue, ^{
+                if (!on && remoteSink) remoteSink(p, 0.f, 0.f);
+                configure(p, nil);
+            });
+        }
+    }
+    pthread_mutex_unlock(&routeLock);
+}
 static void suspend(unsigned reason, BOOL on) {
     dm_haptics_suspend(reason, on);
     void (^stop)(void) = ^{
-        for (int p = 0; p < DM_PLAYERS; p++) for (DmRumbleChannel *c in channels[p]) [c stop];
+        for (int p = 0; p < DM_PLAYERS; p++) {
+            for (DmRumbleChannel *c in channels[p]) [c stop];
+            if (remoteConnected[p] && remoteSink) remoteSink(p, 0.f, 0.f);
+        }
     };
     if (on) { if (dispatch_get_specific(&queue)) stop(); else dispatch_sync(queue, stop); }
 }

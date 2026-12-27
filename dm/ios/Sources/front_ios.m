@@ -13,6 +13,10 @@
 #include "haptics_apple.h"
 #include "save_sync.h"
 #import "CloudSaves.h"
+#if TARGET_OS_TV
+#import "TVPhonePad.h"
+void dm_gamepad_tv_phone_start(UIView *hostView);
+#endif
 
 UIView *dm_gamepad_view(CGRect frame);
 void dm_gamepad_reset(void);
@@ -27,6 +31,9 @@ static CAMetalLayer *g_layer;
 static void front_ios_power_watch(void);
 static void front_ios_audio_watch(void);
 static UILabel *front_ios_fps_label(void);
+#if TARGET_OS_TV
+static void front_tv_boot_spinner_start(UIView *root, UIView *above);
+#endif
 
 @interface DmGameView : UIView
 @end
@@ -74,6 +81,7 @@ static void tv_attach(void);
 static DmRootVC *g_root;
 #if TARGET_OS_TV
 static UITapGestureRecognizer *g_back_press;
+static UITapGestureRecognizer *g_playpause_press;
 #endif
 static void launcher_done(void) { [g_root startGame]; }
 @implementation DmRootVC
@@ -116,6 +124,10 @@ static void launcher_done(void) { [g_root startGame]; }
     [self.view addSubview:self.pad];
     self.fps = front_ios_fps_label();   // above the pad, which hides while a controller is connected
     if (self.fps) [self.view addSubview:self.fps];
+#if TARGET_OS_TV
+    front_tv_boot_spinner_start(self.view, self.game);
+    dm_gamepad_tv_phone_start(self.view);
+#endif
     [self.view setNeedsLayout]; [self.view layoutIfNeeded];
     UIApplication.sharedApplication.idleTimerDisabled = YES;
     tv_attach();   // a TV connected while the launcher showed
@@ -139,6 +151,11 @@ static void launcher_done(void) { [g_root startGame]; }
         g_back_press.allowedPressTypes = @[@(UIPressTypeMenu)];
         [self.view.window addGestureRecognizer:g_back_press];
     }
+    if (!g_playpause_press) {
+        g_playpause_press = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(playPausePressed:)];
+        g_playpause_press.allowedPressTypes = @[@(UIPressTypePlayPause)];
+        [self.view.window addGestureRecognizer:g_playpause_press];
+    }
 #endif
     if (!front_ios_boot_ok() && !front_ios_device_message() && front_ios_boot_message() && !self.presentedViewController) {   // a slim build whose game file image is missing or another version (main.m)
         UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Game files" message:@(front_ios_boot_message()) preferredStyle:UIAlertControllerStyleAlert];
@@ -153,7 +170,15 @@ static void launcher_done(void) { [g_root startGame]; }
 // tvOS leaves for the Home screen when nothing takes a Back press (the remote's Back, a controller's B), and suspends the app rather than ending it. GCEventViewController only stands in the way from inside the
 // responder chain, and this view holds nothing focusable, so this controller stays first responder and a recognizer on the window takes what arrives there. The TV button still leaves the game
 - (BOOL)canBecomeFirstResponder { return YES; }
-- (void)backPressed:(UITapGestureRecognizer *)g { (void)g; LOG("front end: a Back press stayed in the game"); }
+- (void)backPressed:(UITapGestureRecognizer *)g {
+    (void)g;
+    if (tv_phone_overlay_visible()) { tv_phone_set_overlay_visible(0); return; }
+    LOG("front end: a Back press stayed in the game");
+}
+- (void)playPausePressed:(UITapGestureRecognizer *)g {
+    (void)g;
+    tv_phone_toggle_overlay();
+}
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event { (void)event; for (UIPress *p in presses) LOG("front end: press type %ld reached the app", (long)p.type); }
 - (void)pressesChanged:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event { (void)presses; (void)event; }
 - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event { (void)presses; (void)event; }
@@ -245,6 +270,43 @@ static UILabel *front_ios_fps_label(void) {
 
 // Progress screen of the prepare step (front.h front_progress): a dark view over the game's view and the pad, the title, a bar and a count, centered; UIKit views, so it draws while the game's thread waits
 static UIView *g_prog; static UILabel *g_prog_count; static UIProgressView *g_prog_bar; static UILabel *g_prog_title;
+#if TARGET_OS_TV
+// Subtle boot spinner shown between app launch and the first presented Metal frame so large games (e.g. Rayman Legends loading 5,893 shaders) never look frozen on a black screen.
+static UIView *g_boot_spin;
+static void front_tv_boot_spinner_hide(void) {
+    if (!g_boot_spin) return;
+    UIView *v = g_boot_spin; g_boot_spin = nil;
+    [UIView animateWithDuration:0.25 animations:^{ v.alpha = 0.0; } completion:^(BOOL finished) { (void)finished; [v removeFromSuperview]; }];
+}
+static void front_tv_boot_spinner_start(UIView *root, UIView *above) {
+    if (!root || g_boot_spin) return;
+    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(floor((root.bounds.size.width - 960) / 2), floor((root.bounds.size.height - 130) / 2), 960, 130)];
+    box.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    box.userInteractionEnabled = NO;
+    UIActivityIndicatorView *sp = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+    sp.color = [UIColor colorWithWhite:0.92 alpha:1.0];
+    sp.center = CGPointMake(480, 42);
+    [sp startAnimating];
+    [box addSubview:sp];
+    UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(20, 82, 920, 40)];
+    lb.textAlignment = NSTextAlignmentCenter;
+    lb.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
+    lb.font = [UIFont systemFontOfSize:28 weight:UIFontWeightMedium];
+    lb.adjustsFontSizeToFitWidth = YES;
+    lb.minimumScaleFactor = 0.7;
+    NSString *game = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"Loading";
+    lb.text = [NSString stringWithFormat:@"Starting %@…", game];
+    [box addSubview:lb];
+    if (above && above.superview == root) [root insertSubview:box aboveSubview:above]; else [root addSubview:box];
+    g_boot_spin = box;
+    [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *t) {
+        if (!g_boot_spin || mtl_present_count() > 0 || g_prog != nil) {
+            [t invalidate];
+            front_tv_boot_spinner_hide();
+        }
+    }];
+}
+#endif
 void front_progress(const char *title, long done, long total) {
     if (!g_layer) return;
     NSString *tt = title ? @(title) : nil;
@@ -372,9 +434,20 @@ void front_ios_focus_event(int ev) {
     if (!g_layer) return;
     switch (ev) {
         case 0: dm_gamepad_reset(); dm_focus_set(2); save_sync_background(); break;
-        case 1: UIApplication.sharedApplication.idleTimerDisabled = NO; dm_focus_set(3); g_audio_bg = 1; front_ios_audio_apply(); guest_clock_freeze_for(1, 1); dm_gfx_suspend(1); save_sync_background(); break;
-        case 2: dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); front_ios_audio_session(); g_audio_bg = 0; front_ios_audio_apply(); dm_focus_set(2); break;
+        case 1:
+#if TARGET_OS_TV
+            tv_phone_suspend(1);
+#endif
+            UIApplication.sharedApplication.idleTimerDisabled = NO; dm_focus_set(3); g_audio_bg = 1; front_ios_audio_apply(); guest_clock_freeze_for(1, 1); dm_gfx_suspend(1); save_sync_background(); break;
+        case 2:
+#if TARGET_OS_TV
+            tv_phone_suspend(0);
+#endif
+            dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); front_ios_audio_session(); g_audio_bg = 0; front_ios_audio_apply(); dm_focus_set(2); break;
         case 3:   // Becoming active again also ends an interruption whose "ended" never came (not every one sends it), and retries a session that would not activate on the way back
+#if TARGET_OS_TV
+            tv_phone_suspend(0);
+#endif
             UIApplication.sharedApplication.idleTimerDisabled = YES;
             if (g_audio_intr) { LOG("audio session: active again with no interruption-ended notice; resuming"); g_audio_intr = 0; g_session_off = 1; }
             if (g_session_off) front_ios_audio_session();

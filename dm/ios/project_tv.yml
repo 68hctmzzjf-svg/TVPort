@@ -26,6 +26,8 @@ targets:
         compilerFlags: "-Dmain=dm_main"
     dependencies:
       - sdk: libcompression.tbd   # SourcesTV/TVSaves.m
+      - sdk: Network.framework    # SourcesTV/TVPhonePad.m
+      - sdk: CoreImage.framework  # SourcesTV/TVPhonePad.m (QR code)
     postBuildScripts:
       - name: Copy game resources
         script: /bin/bash "${SRCROOT}/tools/stage_resources.sh"
@@ -42,6 +44,9 @@ targets:
         GCSupportsControllerUserInteraction: true   # Physical controllers (GameController)
         GCSupportedGameControllers:
           - ProfileName: ExtendedGamepad
+        NSLocalNetworkUsageDescription: "Allow iPhones on your Wi-Fi to pair as wireless game controllers."
+        NSBonjourServices:
+          - _nxpad._udp
         UIApplicationSceneManifest:         # UIKit stops an app built with this SDK that has no scene lifecycle
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations:
