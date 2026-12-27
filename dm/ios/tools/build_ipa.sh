@@ -117,7 +117,11 @@ mkdir -p Gen/dm/font && cp "${STD_FONT:-/System/Library/Fonts/Supplemental/Arial
 ICON=${DM_ICON:-$(dirname "$ROMFS")/icon.jpg}
 mkdir -p Gen/Assets.xcassets && printf '{"info":{"author":"xcode","version":1}}\n' > Gen/Assets.xcassets/Contents.json || die "asset catalog"
 if [ -f "$ICON" ] && [ "${DM_TVOS:-0}" = 1 ]; then
-  xcrun swift "$IOS_SOURCE/tools/tv_icon.swift" "$ICON" Gen/Assets.xcassets || die "tv_icon.swift: cannot make the Apple TV icon from $ICON"
+  if [ -n "${DM_BANNER:-}" ] && [ -f "$DM_BANNER" ]; then
+    xcrun swift "$IOS_SOURCE/tools/tv_icon.swift" "$ICON" Gen/Assets.xcassets --banner "$DM_BANNER" || die "tv_icon.swift: cannot make the Apple TV icon from $ICON"
+  else
+    xcrun swift "$IOS_SOURCE/tools/tv_icon.swift" "$ICON" Gen/Assets.xcassets || die "tv_icon.swift: cannot make the Apple TV icon from $ICON"
+  fi
   echo "DM_APPICON = AppIcon" >> Gen/dm.xcconfig
   t "Apple TV icon and top shelf image: $ICON"
 elif [ -f "$ICON" ]; then

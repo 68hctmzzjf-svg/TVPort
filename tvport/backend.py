@@ -662,12 +662,17 @@ def generate_project(game: Game, args, team: str, bundle: str, python: str) -> P
     stage('Generating the Apple TV project')
     restore_tables(game)
     env = profile_env(game)
-    env.update(GAME=game.title_id, W=str(game.build), PATCHED=str(game.build / f'patched_{game.package}'), ROMFS=str(game.romfs), MSL_IOS=str(game.shaders), AOC='',
+    aoc_dir = game.build / 'aoc'
+    aoc = str(aoc_dir) if aoc_dir.is_dir() and any(aoc_dir.iterdir()) else ''
+    env.update(GAME=game.title_id, W=str(game.build), PATCHED=str(game.build / f'patched_{game.package}'), ROMFS=str(game.romfs), MSL_IOS=str(game.shaders), AOC=aoc,
                DM_TVOS='1', DM_COPY_ROMFS='NO', DM_SHOW_FPS='1' if args.fps else '0', DM_ENV_FILE=str(write_env(game, args.mode, args.texture_cap, args.players, args.render_scale, not args.no_thermal_cap, args.fps_target)), DM_BUNDLE_ID=bundle, DM_TEAM_ID=team,
                DM_XCODE_PROJECT_DIR=str(game.build / 'tvport-xcode'), DM_XCODE_DERIVED_DATA=str(game.build / 'tvport-derived'), FONT_PY=python)
+    env.setdefault('DM_ENTITLEMENTS', '')
     art = args.art or game.icon
     if art:
         env['DM_ICON'] = str(art)
+    if getattr(args, 'banner', None):
+        env['DM_BANNER'] = str(args.banner)
     stream(['bash', REPO / 'dm/ios/tools/build_ipa.sh', '--prepare-xcode'], env=env, cwd=REPO)
     return game.build / 'tvport-xcode'
 
@@ -928,6 +933,7 @@ def main() -> int:
     build.add_argument('--team')
     build.add_argument('--device')
     build.add_argument('--art', type=Path)
+    build.add_argument('--banner', type=Path)
     build.add_argument('--mode', choices=('handheld', 'docked'), default='handheld')
     build.add_argument('--texture-cap', type=int, choices=TEXTURE_CAPS, default=512)
     build.add_argument('--render-scale', type=render_scale_arg, default=1.0)
