@@ -29,6 +29,9 @@
 #include "motion_fusion.h"
 #include "pad_apple.h"
 #include "pad_slots.h"
+#if TARGET_OS_TV
+#import "TVPhonePad.h"
+#endif
 #include <stdatomic.h>
 
 enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
@@ -536,8 +539,74 @@ static BOOL pads_slotted(GCController *gone) {
         read_pad(c.extendedGamepad);
     }
     dm_pad_players(pad_slot_mask(&g_slots));
+#if TARGET_OS_TV
+    tv_phone_notify_changed();
+#endif
     return pad_slot_mask(&g_slots) != 0;
 }
+#if TARGET_OS_TV
+static int tv_phone_phys_count(void) {
+    int n = 0;
+    for (GCController *c in GCController.controllers) if (c.extendedGamepad) n++;
+    return n;
+}
+static int tv_phone_player_cb(tv_phone_pad *d) {
+    if (g_merge) return 0;
+    return pad_slot_of(&g_slots, (const void *)d);
+}
+static void tv_phone_attach_cb(tv_phone_pad *d) {
+    if (g_merge) {
+        LOG("phone '%s' (%s) connected: player 1 (DM_PAD_MERGE)", d->name, d->transport);
+        dm_haptics_apple_remote(0, 1);
+        return;
+    }
+    int p = pad_slot_take(&g_slots, (const void *)d, d->name);
+    if (p < 0) { LOG("phone '%s' (%s) connected: all %d players are taken", d->name, d->transport, DM_PLAYERS); return; }
+    char nb[16]; npad_name(p, nb, sizeof nb);
+    LOG("phone '%s' (%s) connected: player %d (npad %s)", d->name, d->transport, p + 1, nb);
+    dm_pad_players(pad_slot_mask(&g_slots));
+    dm_haptics_apple_remote(p, 1);
+}
+static void tv_phone_detach_cb(tv_phone_pad *d) {
+    if (g_merge) {
+        dm_motion_clear_hid(0);
+        dm_haptics_apple_remote(0, 0);
+        dm_pad_set(0, 0, 0, 0, 0);
+        return;
+    }
+    int p = pad_slot_of(&g_slots, (const void *)d);
+    if (p < 0) return;
+    char nb[16]; npad_name(p, nb, sizeof nb);
+    LOG("phone '%s' (%s) disconnected: player %d (npad %s) is free", d->name, d->transport, p + 1, nb);
+    dm_motion_clear_hid(p);
+    dm_haptics_apple_remote(p, 0);
+    pad_slot_free(&g_slots, (const void *)d);
+    dm_pad_set_player(p, 0, 0, 0, 0, 0);
+    dm_pad_players(pad_slot_mask(&g_slots));
+}
+static void tv_phone_read_cb(tv_phone_pad *d) {
+    int p = g_merge ? 0 : pad_slot_of(&g_slots, (const void *)d);
+    if (p < 0) return;
+    dm_pad_set_player(p, d->buttons, d->sticks[0], d->sticks[1], d->sticks[2], d->sticks[3]);
+}
+static void tv_phone_motion_cb(tv_phone_pad *d, const float acc[3], const float rot[3], uint64_t sample_ns) {
+    int p = g_merge ? 0 : pad_slot_of(&g_slots, (const void *)d);
+    if (p < 0) return;
+    dm_motion_set_hid(p, acc, rot, sample_ns);
+}
+void dm_gamepad_tv_phone_start(UIView *hostView) {
+    dm_haptics_apple_set_remote_sink(tv_phone_rumble);
+    tv_phone_front front = {
+        .attach = tv_phone_attach_cb,
+        .detach = tv_phone_detach_cb,
+        .read   = tv_phone_read_cb,
+        .motion = tv_phone_motion_cb,
+        .player = tv_phone_player_cb,
+        .physical_count = tv_phone_phys_count,
+    };
+    if (tv_phone_start(&front) && hostView) tv_phone_attach_overlay(hostView);
+}
+#endif
 - (void)padsChanged:(NSNotification *)note {
     GCController *c = note.object, *gone = [note.name isEqual:GCControllerDidDisconnectNotification] ? c : nil;
     if (c && (!c.extendedGamepad || g_merge)) LOG("controller %s: %s%s", gone ? "disconnected" : "connected", pad_name(c), c.extendedGamepad ? "" : " (no extended gamepad profile: not used)");
@@ -547,10 +616,22 @@ static BOOL pads_slotted(GCController *gone) {
 @end
 
 UIView *dm_gamepad_view(CGRect frame) { DmGamepad *v = [[DmGamepad alloc] initWithFrame:frame]; g_view = v; return v; }
-void dm_gamepad_active(void) { dispatch_async(dispatch_get_main_queue(), ^{ for (GCController *c in GCController.controllers) dm_motion_rearm(c); }); }   // On become active: motion_apple.h
+void dm_gamepad_active(void) {
+#if TARGET_OS_TV
+    tv_phone_active(1);
+#endif
+    dispatch_async(dispatch_get_main_queue(), ^{ for (GCController *c in GCController.controllers) dm_motion_rearm(c); });
+}
 void dm_gamepad_reset(void) {   // On resign active: release everything (a key held while switching away and released in background gets no "release")
     dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; });
     pthread_mutex_lock(&g_mu); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
+#if TARGET_OS_TV
+    tv_phone_active(0);
+    for (tv_phone_pad *ph = tv_phone_pads(); ph; ph = ph->next) {
+        int p = g_merge ? 0 : pad_slot_of(&g_slots, (const void *)ph);
+        if (p >= 0) dm_pad_set_player(p, 0, 0, 0, 0, 0);
+    }
+#endif
     if (g_merge) dm_pad_set(0, 0, 0, 0, 0);
     else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
 }
