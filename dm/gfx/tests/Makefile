@@ -177,6 +177,8 @@ t_present_snap: t_present_snap.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_present_snap.m ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) $(FW)
 .PHONY: check_t_present_snap
 check_t_present_snap: t_present_snap
+	DM_NVN_BARRIER=game DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap draw
+	DM_NVN_BARRIER=game DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_present_snap draw
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap suspend
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap pacing
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap copy

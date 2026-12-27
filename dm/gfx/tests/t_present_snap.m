@@ -35,7 +35,7 @@ static void pixels(id<MTLTexture> t, int value) {
 static _Atomic uint64_t gate_note;
 static void gate_encoder(void) {
     pthread_mutex_lock(&g_note_mu);
-    rec_t *r = rec_put(RO_NOTE, 0); r->a[0] = (uint64_t)(uintptr_t)&gate_note; r->a[1] = 1; rec_publish();
+    uint64_t *q = rec_putn(RO_NOTE, 0, 2); q[0] = (uint64_t)(uintptr_t)&gate_note; q[1] = 1; rec_publish();
 }
 static dispatch_semaphore_t suspend_started, suspend_done;
 static void *suspend_thread(void *arg) {
@@ -137,6 +137,52 @@ static void resize_case(void) {
     snap_present(&big);
     CHECK("slot 1's old texture leaves at its next use", ![g_snap_res containsAllocation:old1] && !g_snap[1].old);
 }
+// Finish an independent present between opening and closing a draw pass. No timing assumptions.
+static void present_while_drawing_case(void) {
+    tex_t t = source(0);
+    id<MTLTexture> src = tex_mtl(&t);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> drawable = [g_dev newTextureWithDescriptor:d], target = [g_dev newTextureWithDescriptor:d];
+    res_add(target); res_commit();
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    __weak MTL4RenderPassDescriptor *observed;
+    @autoreleasepool {
+        MTL4RenderPassDescriptor *pd = [MTL4RenderPassDescriptor new];
+        pd.colorAttachments[0].texture = target;
+        pd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        observed = pd;
+        g_enc = enc_r_begin_pass(pd);
+    }
+    CHECK("draw owns its descriptor", g_enc && g_rpw_pd && g_rpw_pd == observed);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block int presented = 0;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+        presented = present_offscreen_wait(src, NULL, drawable);
+        dispatch_semaphore_signal(done);
+    } });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    CHECK("independent present completed", presented != PRESENT_FAILED);
+    CHECK("present preserved the active draw descriptor", g_rpw_pd && g_rpw_pd == observed);
+    // Also exercise an upload-batch encoder ending mid-pass (tex_zero_fill / up_flush on g_up_cb):
+    // must not clobber g_rpw_pd or g_cb's barrier state while g_enc is open.
+    MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:8 height:8 mipmapped:NO];
+    dd.storageMode = MTLStorageModePrivate;
+    dd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> ztex = [g_dev newTextureWithDescriptor:dd];
+    res_add(ztex); res_commit();
+    tex_zero_fill(ztex);
+    up_flush();
+    CHECK("mid-pass upload preserved the active draw descriptor", g_rpw_pd && g_rpw_pd == observed);
+    rp_end();
+    CHECK("draw retained its stored color target for ordering", rpw_has((__bridge void *)target));
+    CHECK("draw let go of its descriptor", !g_rpw_pd);
+    CHECK("draw completed", mtl_wait(mtl_sub_commit(), 3000000000ull));
+    res_remove(ztex);
+    res_remove(target);
+}
 int main(int argc, char **argv) { @autoreleasepool {
     alarm(15); setbuf(stdout, NULL);
     if (argc != 2) return 2;
@@ -146,6 +192,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     else if (!strcmp(argv[1], "pacing")) pacing_case();
     else if (!strcmp(argv[1], "copy")) pending_copy_case();
     else if (!strcmp(argv[1], "resize")) resize_case();
+    else if (!strcmp(argv[1], "draw")) present_while_drawing_case();
     else return 2;
     printf("present snapshots: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }
