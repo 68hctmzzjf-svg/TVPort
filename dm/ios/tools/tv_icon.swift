@@ -132,7 +132,7 @@ func shelfSet(_ art: CGImage, _ name: String, _ w: Int, _ h: Int, in brand: URL)
 }
 
 let args = CommandLine.arguments
-guard args.count >= 3 else { fail("usage: tv_icon.swift <image> <Assets.xcassets> | <image> --preview <out.png>") }
+guard args.count >= 3 else { fail("usage: tv_icon.swift <image> <Assets.xcassets> [--banner <shelf.png>] | <image> --preview <out.png>") }
 let art = loadImage(args[1])
 
 if args[2] == "--preview" {
@@ -144,12 +144,17 @@ if args[2] == "--preview" {
     exit(0)
 }
 
+var shelfArt = art
+if args.count >= 5 && args[3] == "--banner" {
+    shelfArt = loadImage(args[4])
+}
+
 let catalog = URL(fileURLWithPath: args[2]), brand = catalog.appendingPathComponent("AppIcon.brandassets")
 try? FileManager.default.removeItem(at: brand)
 writeJSON(["info": info], catalog.appendingPathComponent("Contents.json"))
 writeJSON(["info": info, "assets": [
     ["idiom": "tv", "size": "400x240", "role": "primary-app-icon", "filename": imageStack(art, "App Icon", 400, 240, [1, 2], in: brand)],
     ["idiom": "tv", "size": "1280x768", "role": "primary-app-icon", "filename": imageStack(art, "App Icon - App Store", 1280, 768, [1], in: brand)],
-    ["idiom": "tv", "size": "1920x720", "role": "top-shelf-image", "filename": shelfSet(art, "Top Shelf Image", 1920, 720, in: brand)],
-    ["idiom": "tv", "size": "2320x720", "role": "top-shelf-image-wide", "filename": shelfSet(art, "Top Shelf Image Wide", 2320, 720, in: brand)],
+    ["idiom": "tv", "size": "1920x720", "role": "top-shelf-image", "filename": shelfSet(shelfArt, "Top Shelf Image", 1920, 720, in: brand)],
+    ["idiom": "tv", "size": "2320x720", "role": "top-shelf-image-wide", "filename": shelfSet(shelfArt, "Top Shelf Image Wide", 2320, 720, in: brand)],
 ]], brand.appendingPathComponent("Contents.json"))
